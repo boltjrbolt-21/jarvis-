@@ -334,7 +334,9 @@ textarea::placeholder{color:var(--ink-3)}
     <h3>Voix et conversation</h3>
     <label>Moteur de voix
       <select id="tts">
-        <option value="ios">Voix de l'iPhone (gratuite)</option>
+        <option value="auto">Naturelle automatique : voix du PC si Lueur est branché (recommandé)</option>
+        <option value="estelle">Estelle, voix neuronale du PC (via Lueur)</option>
+        <option value="ios">Voix de l'iPhone (gratuite, plus robotique)</option>
         <option value="eleven">ElevenLabs (voix humaine)</option>
         <option value="piper">Voix française hors ligne (Piper, gratuite)</option>
         <option value="lueur">Lueur · Kyutai, façon Moshi (voix Estelle + écoute en continu, sur ton PC)</option>
@@ -452,9 +454,11 @@ textarea::placeholder{color:var(--ink-3)}
     web: true, persona: "concis", coach: "on", brief: "on", voice: "", rate: "1.05", silence: "1100", speak: true, autoListen: "0", stopWord: "1",
     lueurUrl: "", lueurKey: "", lueurModel: "local:gemma4:12b",
     localModel: "auto", localSpec: "sante",
-    tts: "ios", elKey: "", elModel: "eleven_flash_v2_5", elVoice: "", piperVoice: "fr_FR-siwis-medium", appleShortcut: "Jarvis Calendrier"
+    tts: "auto", elKey: "", elModel: "eleven_flash_v2_5", elVoice: "", piperVoice: "fr_FR-siwis-medium", appleShortcut: "Jarvis Calendrier"
   }, store.get("cfg", {}));
   const saveCfg = () => store.set("cfg", cfg);
+  // Kévin found the iPhone voice robotic (2026-12-02): the old default moves once to the natural automatic voice
+  if(cfg.tts === "ios" && !localStorage.getItem("jarvis:ttsAuto")){ cfg.tts = "auto"; localStorage.setItem("jarvis:ttsAuto", "1"); saveCfg(); }
   // keys carried in the link (#cfg=…, never sent to the server): restores them in any Safari context
   // ---- connection link: keys encrypted with a code only Kévin knows (AES-GCM, key derived by PBKDF2) ----
   const b64u = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -767,11 +771,13 @@ textarea::placeholder{color:var(--ink-3)}
   }
   ["touchend","click","keydown"].forEach(ev => document.addEventListener(ev, unlockAudio, {capture:true, passive:true}));
 
-  const useEleven = () => cfg.tts === "eleven" && !!cfg.elKey.trim();
+  const useEleven = () => (cfg.tts === "eleven" || cfg.tts === "auto") && !!cfg.elKey.trim();
   const usePiper = () => cfg.tts === "piper";
   const useKyutai = () => cfg.tts === "lueur" && lueurOn();   // Kyutai on Kévin's PC: Estelle voice + streaming ears
-  const neural = () => useEleven() || usePiper() || useKyutai();          // voices played as audio files through <audio>
-  const fetchVoice = text => useEleven() ? elFetch(text) : useKyutai() ? kyutaiFetch(text) : piperFetch(text);
+  // natural voice by default: the PC's neural voice when Lueur is set up (iPhone voices sound robotic), else ElevenLabs if a key exists
+  const useEstelle = () => lueurOn() && (cfg.tts === "lueur" || cfg.tts === "estelle" || (cfg.tts === "auto" && !cfg.elKey.trim()));
+  const neural = () => useEleven() || usePiper() || useEstelle();          // voices played as audio files through <audio>
+  const fetchVoice = text => useEleven() ? elFetch(text) : useEstelle() ? kyutaiFetch(text) : piperFetch(text);
   // ---- Estelle (Pocket TTS on the PC): PCM streamed by Lueur, wrapped in a WAV for the <audio> player ----
   function kyutaiFetch(text){
     const p = (async () => {
@@ -796,7 +802,7 @@ textarea::placeholder{color:var(--ink-3)}
     const clean = speakMath(text).replace(/[*_#`>|]/g,"").replace(/https?:\/\/\S+/g,"").replace(/\[[^\]]*\]\([^)]*\)/g,"").trim();
     // cut only at sentence ends, and keep chunks long: fewer breaks = smoother speech
     const parts = clean.split(/(?<=[.!?…])\s+|\n+/).filter(p => p.trim());
-    const max = useEleven() ? 400 : usePiper() || useKyutai() ? 200 : 240;
+    const max = useEleven() ? 400 : usePiper() || useEstelle() ? 200 : 240;
     const out = []; let buf = "";
     for(const p of parts){ if(buf && (buf + " " + p).length > max){ out.push(buf); buf = p; } else buf = buf ? buf + " " + p : p; }
     if(buf.trim()) out.push(buf.trim());
@@ -900,7 +906,7 @@ textarea::placeholder{color:var(--ink-3)}
     if(gen !== ttsGen){ URL.revokeObjectURL(url); return; }
     const done = () => { URL.revokeObjectURL(url); player.onended = player.onerror = null; if(gen === ttsGen) speakNext(); };
     player.onended = done;
-    const who = usePiper() ? "Piper" : useKyutai() ? "Kyutai" : "ElevenLabs";
+    const who = usePiper() ? "Piper" : useEstelle() ? "Estelle (PC)" : "ElevenLabs";
     nowSpoken = item.text + " " + (queue[0]?.text || "");
     player.onerror = () => { diag.voix = who + " : lecture impossible"; done(); };
     player.src = url;
@@ -2264,7 +2270,7 @@ textarea::placeholder{color:var(--ink-3)}
 
   // ================= settings =================
   const fields = ["provider","claudeKey","claudeModel","dsKey","dsModel","dsBase","persona","rate","silence","tts","elKey","elModel","elVoice","autoListen","stopWord","localModel","expert","pharma","coach","brief","appleShortcut","localSpec","piperVoice","tsKey","metaKey","metaModel","lueurUrl","lueurKey","lueurModel"];
-  const syncTts = () => { const t = $("tts").value; $("elBox").hidden = t !== "eleven"; $("piperBox").hidden = t !== "piper"; $("lueurVoixNote").hidden = t !== "lueur"; $("voiceSel").closest("label").hidden = $("iosHint").hidden = t !== "ios"; };
+  const syncTts = () => { const t = $("tts").value; $("elBox").hidden = t !== "eleven"; $("piperBox").hidden = t !== "piper"; $("lueurVoixNote").hidden = t !== "lueur"; $("voiceSel").closest("label").hidden = $("iosHint").hidden = t !== "ios" && t !== "auto"; };
   $("piperLoad").onclick = async () => {
     const b = $("piperLoad"); b.disabled = true;
     try{
