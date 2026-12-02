@@ -819,7 +819,7 @@ textarea::placeholder{color:var(--ink-3)}
     const parts = chunkText(text); if(!parts.length) return;
     setAudioMode(ky ? "play-and-record" : "playback");   // Kyutai keeps the mic open while Jarvis speaks
     queue.push(...parts.map(t => ({ text: t, p: null })));
-    if(eleven && !queue[0].p) queue[0].p = fetchVoice(queue[0].text);   // start fetching at once
+    if(eleven && !estelleFlux() && !queue[0].p) queue[0].p = fetchVoice(queue[0].text);   // start fetching at once
     if(!speaking){
       speaking = true; started = false; stopListening(); startStopWatch();
       speakNext();
@@ -829,7 +829,46 @@ textarea::placeholder{color:var(--ink-3)}
   function speakNext(){
     if(!queue.length){ speaking = false; stopWatch(); afterSpeech(); return; }
     const item = queue.shift();
-    if(neural()) playEleven(item); else speakSynth(item.text);
+    if(estelleFlux()) playEstelleStream(item); else if(neural()) playEleven(item); else speakSynth(item.text);
+  }
+  // ---- PC voice played AS IT IS SYNTHESISED (WebAudio): first sound ~0.3 s instead of waiting for the whole sentence ----
+  const estelleFlux = () => useEstelle() && !useEleven();
+  const estelleSources = new Set();
+  async function playEstelleStream(item){
+    const gen = ttsGen;
+    try{
+      if(!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+      await actx.resume?.();
+      const r = await fetch(cfg.lueurUrl.trim().replace(/\/+$/, "") + "/api/voix/tts", { method:"POST", signal: elCtl.signal,
+        headers:{ "content-type":"application/json", "authorization":"Bearer " + cfg.lueurKey.trim() }, body: JSON.stringify({ texte: item.text }) });
+      if(!r.ok) throw new Error("erreur " + r.status);
+      nowSpoken = item.text + " " + (queue[0]?.text || "");
+      const reader = r.body.getReader();
+      let rest = new Uint8Array(0), t = 0, last = null;
+      for(;;){
+        const { value, done } = await reader.read();
+        if(gen !== ttsGen){ try{ reader.cancel(); }catch{} return; }
+        if(value){ const b = new Uint8Array(rest.length + value.length); b.set(rest); b.set(value, rest.length); rest = b; }
+        const n = rest.length >> 1;
+        if(n >= (t ? 4800 : 2400) || (done && n)){   // 0.1 s for the very first block, then 0.2 s blocks, queued back to back
+          const buf = actx.createBuffer(1, n, 24000), ch = buf.getChannelData(0), dv = new DataView(rest.buffer, rest.byteOffset, n * 2);
+          for(let i = 0; i < n; i++) ch[i] = dv.getInt16(2 * i, true) / 32768;
+          rest = rest.slice(n * 2);
+          const src = actx.createBufferSource(); src.buffer = buf; src.connect(actx.destination);
+          const at = Math.max(actx.currentTime + .03, t); src.start(at); t = at + buf.duration;
+          estelleSources.add(src); src.onended = () => estelleSources.delete(src); last = src;
+          if(!started){ started = true; diag.voix = "voix du PC en flux OK"; }
+          setMode("speaking");
+        }
+        if(done) break;
+      }
+      if(!last){ speakNext(); return; }
+      last.onended = () => { estelleSources.delete(last); if(gen === ttsGen) speakNext(); };
+    }catch(e){
+      if(gen !== ttsGen || e.name === "AbortError") return;
+      diag.voix = "voix du PC : " + String(e.message).slice(0, 80) + " → voix de l'iPhone";
+      speakSynth(item.text);
+    }
   }
   function speakSynth(text){
     if(!synth){ speakNext(); return; }
@@ -925,6 +964,7 @@ textarea::placeholder{color:var(--ink-3)}
     ttsGen++; queue.length = 0; speaking = false; stopWatch();
     elCtl.abort(); elCtl = new AbortController();
     try{ player.onended = player.onerror = null; player.pause(); }catch{}
+    estelleSources.forEach(s => { try{ s.onended = null; s.stop(); }catch{} }); estelleSources.clear();
     try{ synth?.cancel(); }catch{}
     if(mode === "speaking") setMode("idle", "");
   }
