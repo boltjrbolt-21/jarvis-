@@ -517,6 +517,17 @@ textarea::placeholder{color:var(--ink-3)}
   let goals = store.get("goals", []);          // [{id, text, why, due, created, status, notes:[{t, text}]}]
   const saveGoals = () => store.set("goals", goals.slice(-40));
   const MEM_MAX = 150;
+  // Memory by relevance (OpenJarvis memory primitive, BM25-lite): the facts sharing words with the question,
+  // plus the most recent ones — instead of sending all 150 facts with every request.
+  let lastQuery = "";
+  const motsCles = s => new Set(String(s).toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").match(/[a-z0-9]{4,}/g) || []);
+  function usefulMemories(q, k = 12, recent = 6){
+    const mq = motsCles(q);
+    const scored = memories.map((m, i) => { let s = 0; for(const w of motsCles(m)) if(mq.has(w)) s++; return { m, i, s }; })
+      .filter(x => x.s > 0).sort((a, b) => b.s - a.s || b.i - a.i).slice(0, k);
+    const keep = new Set([...scored.map(x => x.i), ...memories.map((_, i) => i).slice(-recent)]);
+    return memories.filter((_, i) => keep.has(i));
+  }
   let notes = store.get("notes", []);
   let turns = store.get("turns", []);           // [{role, content(string)}]
   let timers = [];
@@ -1327,7 +1338,7 @@ textarea::placeholder{color:var(--ink-3)}
       "Utilise tes outils quand c'est utile. Mémorise un fait durable que l'utilisateur énonce clairement.",
       "Jarvis s'arrête quand la page est fermée : mémoire et notes restent enregistrées, mais un minuteur ne sonne que si Jarvis reste ouvert. Pour créer un rendez-vous daté, utilise add_event. Pour consulter, modifier ou supprimer l'agenda, utilise read_calendar, update_calendar_event ou delete_calendar_event. Pour les tâches Apple, utilise add_apple_reminder, read_apple_reminders ou update_apple_reminder. Dis simplement de toucher le bouton affiché : le raccourci Apple demandera l'autorisation et renverra le résultat à Jarvis.",
       "Minuteurs en cours : " + (timers.filter(t => !t.done).map(t => `${t.label} (reste ${fmtLeft(t.end - Date.now())})`).join(", ") || "aucun") + ".",
-      "Mémoire : " + (memories.length ? memories.map(m => "- " + m).join("\n") : "vide"),
+      "Mémoire (souvenirs utiles à cette question) : " + (memories.length ? usefulMemories(lastQuery).map(m => "- " + m).join("\n") : "vide"),
       "Notes : " + (notes.length ? notes.map(n => "- " + n).join("\n") : "aucune")
     ].filter(Boolean).join("\n");
   }
@@ -1652,7 +1663,7 @@ textarea::placeholder{color:var(--ink-3)}
     const id = "jarvis-" + crypto.randomUUID();
     const consignes = [
       "Tu réponds à travers Jarvis, l'assistant vocal de Kévin : tes réponses sont lues à voix haute. Tutoie-le, va droit au but, phrases naturelles, pas de tableau. Garde une liste ou un QCM seulement s'il le demande.",
-      memories.length ? "Ce que tu sais de Kévin : " + memories.slice(-30).join(" ; ") : ""
+      memories.length ? "Ce que tu sais de Kévin : " + usefulMemories(lastQuery).join(" ; ") : ""
     ].filter(Boolean).join("\n");
     const base = cfg.lueurUrl.trim().replace(/\/+$/, "");
     let resp;
@@ -1680,20 +1691,47 @@ textarea::placeholder{color:var(--ink-3)}
   const localReady = () => !!llm || !!store.get("localReady", null);
 
   // ---- Auto: the team. Free local commands first, then Claude (with its expert), DeepSeek as backup, local model when offline ----
+  // ---- learned router: Beta(a, b) per (question class, brain), fed by 👍/👎 ----
+  const COST = { claude: .12, deepseek: .04, meta: .04, lueur: 0, local: .2 };   // cost / weakness malus on a 0-1 scale
+  let routes = store.get("routes", {}), routeLog = null;
+  const saveRoutes = () => store.set("routes", routes);
+  // prior: Lueur starts as favourite for course questions (it has Kévin's indexed lectures)
+  const routeStat = (cls, p) => ((routes[cls] ||= {})[p] ||= cls === "cours" && p === "lueur" ? { a: 4, b: 1 } : { a: 1, b: 1 });
+  function queryClass(q){
+    if(/\b(agenda|calendrier|rendez-vous|rdv|rappel|minuteur|timer|alarme|note|objectif|réveil)\b/i.test(q)) return "outils";
+    if(/\b(météo|actu|actualité|aujourd'hui|score|match|prix|bourse|horaire|news)\b/i.test(q)) return "actu";
+    if(COURS_RE.test(q)) return "cours";
+    if(PHARMA_RE.test(q)) return "sante";
+    return "general";
+  }
+  // Thompson sampling: Beta draw as the ratio of two Gamma draws (Marsaglia-Tsang; a, b ≥ 1 here)
+  function gammaDraw(k){
+    const d = k - 1/3, c = 1 / Math.sqrt(9 * d);
+    for(;;){
+      let x, v; do{ const u1 = Math.random() || 1e-9, u2 = Math.random(); x = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2); v = 1 + c * x; }while(v <= 0);
+      v = v * v * v; const u = Math.random();
+      if(u < 1 - .0331 * x ** 4 || Math.log(u) < .5 * x * x + d * (1 - v + Math.log(v))) return d * v;
+    }
+  }
+  const betaDraw = ({ a, b }) => { const x = gammaDraw(a), y = gammaDraw(b); return x / (x + y); };
   async function runAuto(textHistory, claudeHistory, onText, signal, img){
     const hasImg = !!img;
     const last = textHistory[textHistory.length-1]?.content;
     if(typeof last === "string" && !hasImg){ const d = localCommand(last); if(d){ onText(d); return { out: d, by: "local" }; } }
     const online = navigator.onLine !== false;
-    const chain = [];
-    // course questions go to Lueur first: it has Kévin's indexed courses; otherwise it is the free backup
-    const coursQ = online && lueurOn() && typeof last === "string" && COURS_RE.test(last);
-    if(coursQ) chain.push("lueur");
-    if(online && cfg.claudeKey.trim()) chain.push("claude");
-    if(online && cfg.dsKey.trim() && !hasImg) chain.push("deepseek");
-    if(online && cfg.metaKey.trim() && !hasImg) chain.push("meta");
-    if(online && lueurOn() && !coursQ) chain.push("lueur");
+    // Learned, local-first routing (after OpenJarvis' bandit router): the brains able to handle this kind of
+    // question are ranked by a Thompson draw on Kévin's 👍/👎 for this class, minus their cost; free Lueur wins ties.
+    const cls = queryClass(typeof last === "string" ? last : "");
+    const able = [];
+    if(online && cfg.claudeKey.trim()) able.push("claude");
+    if(online && cfg.dsKey.trim() && !hasImg) able.push("deepseek");
+    if(online && cfg.metaKey.trim() && !hasImg) able.push("meta");
+    // Lueur has Kévin's courses but not Jarvis' tools (agenda, reminders, timers) nor live news
+    if(online && lueurOn() && cls !== "outils" && cls !== "actu") able.push("lueur");
+    const chain = able.map(p => ({ p, s: betaDraw(routeStat(cls, p)) - (COST[p] || 0) })).sort((a, b) => b.s - a.s).map(x => x.p);
+    if(online && lueurOn() && !chain.includes("lueur")) chain.push("lueur");   // still a free backup
     if(localReady() && !hasImg) chain.push("local");
+    routeLog = { cls, order: chain.slice(0, 3).join(" > ") };
     if(!chain.length) throw new Error(online ? "Aucun modèle disponible : ajoute une clé Claude, DeepSeek ou Meta, branche Lueur, ou télécharge le modèle local." : "Pas de réseau et le modèle local n'est pas téléchargé (Réglages › Modèle local, en Wi-Fi).");
     let lastErr;
     for(const p of chain){
@@ -1706,7 +1744,7 @@ textarea::placeholder{color:var(--ink-3)}
         return { out, by: p };
       }catch(e){
         if(e.name === "AbortError") throw e;
-        lastErr = e;
+        lastErr = e; routeStat(cls, p).b += .5; saveRoutes();   // a failure counts as half a 👎
         const next = chain[chain.indexOf(p) + 1];
         if(next) addMsg("sys", `${PROV_LABEL[p]} indisponible (${e.message.slice(0,90)}) : ${PROV_LABEL[next]} prend le relais.`);
       }
@@ -1772,7 +1810,7 @@ textarea::placeholder{color:var(--ink-3)}
       `Maintenant : ${nowLong()}.`,
       "Tu n'as pas accès à internet : pour l'actualité, la météo ou un fait récent, dis simplement que tu ne peux pas le savoir hors ligne.",
       lessons ? "Règles à suivre : " + lessons.split("\n").slice(0,5).join(" ") : "",
-      "Ce que tu sais de Kévin : " + (memories.length ? memories.slice(-40).join(" ; ") : "rien pour l'instant."),
+      "Ce que tu sais de Kévin : " + (memories.length ? usefulMemories(lastQuery).join(" ; ") : "rien pour l'instant."),
       notes.length ? "Ses notes : " + notes.join(" ; ") : ""
     ].filter(Boolean).join("\n");
     const recent = history.slice(-10); while(recent.length > 1 && recent[0].role !== "user") recent.shift();
@@ -1801,12 +1839,19 @@ textarea::placeholder{color:var(--ink-3)}
   const REFLECT_EVERY = 6, REFLECT_COOLDOWN_MS = 60000;
   const saveLearn = () => { store.set("journal", journal.slice(-60)); store.set("learn", learn); };
   function logExchange(q, a, by, expert, ms){
-    const e = { id: Date.now().toString(36) + Math.random().toString(36).slice(2,5), t: Date.now(), q: String(q).slice(0,240), a: String(a).slice(0,360), by, expert, ms: Math.round(ms), fb: 0 };
+    const e = { id: Date.now().toString(36) + Math.random().toString(36).slice(2,5), t: Date.now(), q: String(q).slice(0,240), a: String(a).slice(0,360), by, expert, ms: Math.round(ms), fb: 0, cls: queryClass(String(q)) };
     journal.push(e); journal = journal.slice(-60); saveLearn(); return e.id;
   }
   function rate(id, fb){
     const e = journal.find(x => x.id === id); if(!e || e.fb === fb) return false;
     if(!e.fb) learn.rated++;
+    // the router learns which brain Kévin prefers for this class of question (expert answers aren't the brain's)
+    if(e.by in COST && !e.expert){
+      const st = routeStat(e.cls || queryClass(e.q), e.by);
+      if(e.fb > 0) st.a--; else if(e.fb < 0) st.b--;   // a changed mind replaces the earlier vote
+      if(fb > 0) st.a++; else if(fb < 0) st.b++;
+      st.a = Math.max(1, st.a); st.b = Math.max(1, st.b); saveRoutes();
+    }
     e.fb = fb; saveLearn();
     if(learn.rated >= REFLECT_EVERY && cfg.claudeKey.trim() && navigator.onLine !== false) void reflect(false);
     return true;
@@ -2004,6 +2049,7 @@ textarea::placeholder{color:var(--ink-3)}
     if(camLive() && !pendingImg && !opts.hidden){ const f = await grabFrame(); if(f){ pendingImg = f; } }
     const displayedText = text;
     let requestText = text;
+    lastQuery = text;
     // "non, c'est faux" right after an answer counts as a 👎 and sends the next answer through the expert
     const prevJ = journal[journal.length-1];
     if(CORRECTION_RE.test(text.trim()) && prevJ && !prevJ.fb && Date.now() - prevJ.t < 10*60000){
@@ -2212,6 +2258,12 @@ textarea::placeholder{color:var(--ink-3)}
   }
   function renderDiag(){
     diag.apprentissage = `${journal.filter(e => e.fb > 0).length} 👍 · ${journal.filter(e => e.fb < 0).length} 👎 · ${lessons ? lessons.split("\n").length : 0} règles · ${learn.count} bilan${learn.count > 1 ? "s" : ""}`;
+    // telemetry (OpenJarvis-style): share, average time and 👍 rate of each brain over the last 60 exchanges
+    const par = {};
+    for(const e of journal){ const s = par[e.by] ||= { n: 0, ms: 0, up: 0, rated: 0 }; s.n++; s.ms += e.ms || 0; if(e.fb){ s.rated++; if(e.fb > 0) s.up++; } }
+    diag["répartition"] = Object.entries(par).sort((a, b) => b[1].n - a[1].n)
+      .map(([p, s]) => `${PROV_LABEL[p] || p} ${Math.round(100 * s.n / journal.length)} % · ${(s.ms / s.n / 1000).toFixed(1)} s${s.rated ? ` · ${Math.round(100 * s.up / s.rated)} % 👍` : ""}`).join(" | ") || "aucun échange";
+    diag["routage appris"] = routeLog ? `${routeLog.cls} → ${routeLog.order}` : "pas encore utilisé (mode Auto)";
     const ul = $("diag"); ul.innerHTML = "";
     Object.entries(diag).forEach(([k, v]) => { const li = document.createElement("li"); const a = document.createElement("span"); a.textContent = k; const b = document.createElement("span"); b.textContent = v; li.append(a, b); ul.append(li); });
   }
