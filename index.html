@@ -308,15 +308,19 @@ textarea::placeholder{color:var(--ink-3)}
     <h3>Modèle local</h3>
     <label>Modèle
       <select id="localModel">
-        <option value="Qwen2.5-1.5B-Instruct">Qwen 2.5 · 1,5 B (≈ 1 Go, meilleur)</option>
-        <option value="Qwen2.5-0.5B-Instruct">Qwen 2.5 · 0,5 B (≈ 400 Mo, plus léger)</option>
+        <option value="auto">Le meilleur qui tient sur ton iPhone (recommandé)</option>
+        <option value="Qwen3.5-4B">Qwen 3.5 · 4 B (≈ 3,9 Go, le plus fort)</option>
+        <option value="Ministral-3-3B-Instruct-2512-BF16">Ministral 3 · 3 B, Mistral (≈ 2,9 Go, français natif)</option>
+        <option value="Qwen3.5-2B">Qwen 3.5 · 2 B (≈ 2,2 Go)</option>
+        <option value="Qwen2.5-1.5B-Instruct">Qwen 2.5 · 1,5 B (≈ 1 Go)</option>
+        <option value="Qwen2.5-0.5B-Instruct">Qwen 2.5 · 0,5 B (≈ 400 Mo, le plus léger)</option>
       </select>
     </label>
     <label>Spécialité du modèle local
       <select id="localSpec"><option value="sante">Sciences, pharmacie, médecine</option><option value="general">Généraliste</option></select>
     </label>
     <button class="iconbtn wide" id="localLoad" type="button">Télécharger et tester le modèle local</button>
-    <span class="note" style="display:block;padding-block:6px">Tourne entièrement sur l'iPhone : rien n'est envoyé, aucune clé, aucun coût. À télécharger une fois (en Wi-Fi). Il comprend et parle moins bien que Claude, n'a pas accès à internet et ne gère que les minuteurs, la mémoire et les calculs simples. Demande iOS 26 ou plus récent (WebGPU).</span>
+    <span class="note" style="display:block;padding-block:6px">Tourne entièrement sur l'iPhone : rien n'est envoyé, aucune clé, aucun coût. À télécharger une fois (en Wi-Fi). « Le meilleur » essaie d'abord Qwen 3.5 · 4 B (≈ 3,9 Go), puis descend tout seul vers un modèle plus léger si l'iPhone manque de mémoire. Il comprend moins bien que Claude, n'a pas accès à internet et ne gère que les minuteurs, la mémoire et les calculs simples. Demande iOS 26 ou plus récent (WebGPU).</span>
 
     <button class="iconbtn wide" id="cfgLink" type="button">Copier mon lien de connexion (clés incluses)</button>
     <button class="iconbtn wide" id="cfgPaste" type="button">Coller mon lien de connexion</button>
@@ -447,7 +451,7 @@ textarea::placeholder{color:var(--ink-3)}
     dsKey: "", dsModel: "deepseek-v4-flash", dsBase: "https://api.deepseek.com", metaKey: "", metaModel: "muse-spark-1.3",
     web: true, persona: "concis", coach: "on", brief: "on", voice: "", rate: "1.05", silence: "1100", speak: true, autoListen: "0", stopWord: "1",
     lueurUrl: "", lueurKey: "", lueurModel: "local:gemma4:12b",
-    localModel: "Qwen2.5-1.5B-Instruct", localSpec: "sante",
+    localModel: "auto", localSpec: "sante",
     tts: "ios", elKey: "", elModel: "eleven_flash_v2_5", elVoice: "", piperVoice: "fr_FR-siwis-medium", appleShortcut: "Jarvis Calendrier"
   }, store.get("cfg", {}));
   const saveCfg = () => store.set("cfg", cfg);
@@ -1752,21 +1756,45 @@ textarea::placeholder{color:var(--ink-3)}
     throw lastErr;
   }
   let llm = null, llmId = null, llmLoading = null;
+  // best on-device models WebLLM 0.2.89 offers (Dec 2026), strongest first; "auto" walks down until one fits
+  const LOCAL_LADDER = ["Qwen3.5-4B", "Ministral-3-3B-Instruct-2512-BF16", "Qwen3.5-2B", "Qwen2.5-1.5B-Instruct", "Qwen2.5-0.5B-Instruct"];
+  // Kévin asked for the best local model: an old default (Qwen 2.5 1.5 B) moves to "auto" once
+  if(cfg.localModel === "Qwen2.5-1.5B-Instruct" && !store.get("localAuto", false)){ cfg.localModel = "auto"; store.set("localAuto", true); saveCfg(); }
   async function loadLocal(onProgress){
     if(!navigator.gpu) throw new Error("Modèle local impossible : ce navigateur n'a pas WebGPU. Mets l'iPhone à jour (iOS 26 ou plus récent) et utilise Safari.");
     const adapter = await navigator.gpu.requestAdapter().catch(() => null);
     if(!adapter) throw new Error("Modèle local impossible : WebGPU est désactivé sur cet appareil.");
-    const id = cfg.localModel + (adapter.features.has("shader-f16") ? "-q4f16_1-MLC" : "-q4f32_1-MLC");
-    if(llm && llmId === id) return llm;
+    const suffix = adapter.features.has("shader-f16") ? "-q4f16_1-MLC" : "-q4f32_1-MLC";
+    // "auto": the strongest model first, then lighter ones. A model that failed — or made Safari reload the tab
+    // for lack of memory (marker left in "localTrying") — is skipped from then on.
+    const crashed = store.get("localTrying", null);
+    if(crashed){ store.set("localFailed", [...new Set([...store.get("localFailed", []), crashed])]); store.set("localTrying", null); }
+    const failed = store.get("localFailed", []);
+    const ladder = cfg.localModel === "auto" ? LOCAL_LADDER.filter(m => !failed.includes(m + suffix)) : [cfg.localModel];
+    if(!ladder.length) throw new Error("Modèle local : aucun modèle ne tient sur cet appareil.");
+    if(llm && ladder.some(m => m + suffix === llmId)) return llm;
     if(llmLoading) return llmLoading;
     llmLoading = (async () => {
-      const webllm = await import("https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.85/+esm");   // pinned: dynamic import can't carry SRI
+      const webllm = await import("https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm");   // pinned: dynamic import can't carry SRI
       if(llm){ try{ await llm.unload(); }catch{} llm = null; llmId = null; }
-      const eng = await webllm.CreateMLCEngine(id, { initProgressCallback: r => onProgress?.(r) });
-      llm = eng; llmId = id; store.set("localReady", id); return eng;
+      let lastErr;
+      for(const m of ladder){
+        const id = m + suffix;
+        store.set("localTrying", id);
+        try{
+          const eng = await webllm.CreateMLCEngine(id, { initProgressCallback: r => onProgress?.(r, m) });
+          store.set("localTrying", null);
+          llm = eng; llmId = id; store.set("localReady", id); return eng;
+        }catch(e){
+          store.set("localTrying", null); lastErr = e;
+          if(cfg.localModel !== "auto") break;
+          store.set("localFailed", [...new Set([...store.get("localFailed", []), id])]);   // too big here: try the next one
+        }
+      }
+      throw lastErr;
     })();
     try{ return await llmLoading; }
-    catch(e){ throw new Error("Modèle local : chargement impossible (" + String(e.message || e).slice(0,160) + "). Si l'iPhone manque de mémoire, prends le modèle 0,5 B."); }
+    catch(e){ throw new Error("Modèle local : chargement impossible (" + String(e.message || e).slice(0,160) + "). Choisis « Le meilleur qui tient sur ton iPhone » ou un modèle plus léger."); }
     finally{ llmLoading = null; }
   }
   // the small model can't use tools reliably: the common commands are handled here directly
@@ -1800,7 +1828,7 @@ textarea::placeholder{color:var(--ink-3)}
     const last = history[history.length-1];
     const direct = typeof last?.content === "string" ? localCommand(last.content) : null;
     if(direct){ onText(direct); return direct; }
-    const eng = await loadLocal(r => setMode("thinking", "Chargement du modèle local… " + Math.round((r.progress || 0) * 100) + " %"));
+    const eng = await loadLocal((r, m) => setMode("thinking", "Chargement de " + (m || "du modèle local").replace(/-Instruct.*|-BF16/, "") + "… " + Math.round((r.progress || 0) * 100) + " %"));
     setMode("thinking", "Réflexion (local)…");
     const spec = cfg.localSpec !== "general";
     const sys = [
@@ -1821,7 +1849,8 @@ textarea::placeholder{color:var(--ink-3)}
     signal.addEventListener("abort", onAbort);
     let full = "";
     try{
-      const stream = await eng.chat.completions.create({ messages: msgs, stream: true, temperature: spec ? .3 : .6, max_tokens: spec ? 420 : 320 });
+      // Qwen 3.x thinks before answering by default: far too slow on a phone, so the reasoning block is skipped
+      const stream = await eng.chat.completions.create({ messages: msgs, stream: true, temperature: spec ? .3 : .6, max_tokens: spec ? 420 : 320, ...(/^Qwen3/.test(llmId) ? { extra_body: { enable_thinking: false } } : {}) });
       for await (const ch of stream){
         const d = ch.choices?.[0]?.delta?.content;
         if(d){ full += d; onText(full); }
@@ -2360,7 +2389,7 @@ textarea::placeholder{color:var(--ink-3)}
   $("localLoad").onclick = async () => {
     const b = $("localLoad"); b.disabled = true;
     try{
-      await loadLocal(r => { b.textContent = "Téléchargement… " + Math.round((r.progress || 0) * 100) + " %"; });
+      await loadLocal((r, m) => { b.textContent = (m || "").replace(/-Instruct.*|-BF16/, "") + " : téléchargement… " + Math.round((r.progress || 0) * 100) + " %"; });
       b.textContent = "Modèle local prêt ✓";
       addMsg("sys", "Modèle local prêt : " + llmId + ". Choisis « Local » comme modèle utilisé (ou touche la pastille en haut).");
     }catch(e){ b.textContent = "Télécharger et tester le modèle local"; addMsg("sys", e.message); }
