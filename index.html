@@ -1756,6 +1756,7 @@ textarea::placeholder{color:var(--ink-3)}
     throw lastErr;
   }
   let llm = null, llmId = null, llmLoading = null;
+  const sansPensee = t => "<think>".startsWith(t.trimStart()) ? "" : t.replace(/^\s*<think>[\s\S]*?(<\/think>|$)\s*/, "");
   // best on-device models WebLLM 0.2.89 offers (Dec 2026), strongest first; "auto" walks down until one fits
   const LOCAL_LADDER = ["Qwen3.5-4B", "Ministral-3-3B-Instruct-2512-BF16", "Qwen3.5-2B", "Qwen2.5-1.5B-Instruct", "Qwen2.5-0.5B-Instruct"];
   // Kévin asked for the best local model: an old default (Qwen 2.5 1.5 B) moves to "auto" once
@@ -1853,11 +1854,12 @@ textarea::placeholder{color:var(--ink-3)}
       const stream = await eng.chat.completions.create({ messages: msgs, stream: true, temperature: spec ? .3 : .6, max_tokens: spec ? 420 : 320, ...(/^Qwen3/.test(llmId) ? { extra_body: { enable_thinking: false } } : {}) });
       for await (const ch of stream){
         const d = ch.choices?.[0]?.delta?.content;
-        if(d){ full += d; onText(full); }
+        // the (empty) <think></think> block Qwen still emits is never shown nor spoken
+        if(d){ full += d; const vu = sansPensee(full); if(vu) onText(vu); }
       }
     }finally{ signal.removeEventListener("abort", onAbort); }
     if(signal.aborted) throw new DOMException("Interrompu", "AbortError");
-    return full;
+    return sansPensee(full);
   }
 
   // ================= learning: feedback journal + periodic self-review by the expert =================
